@@ -1,0 +1,25 @@
+# out-of-tree kernel module build artefacts (keep ch341.c, Makefile, *.sh)
+kernel/ch341-oot/*.ko
+kernel/ch341-oot/*.o
+kernel/ch341-oot/*.mod
+kernel/ch341-oot/*.mod.c
+kernel/ch341-oot/.*.cmd
+kernel/ch341-oot/modules.order
+kernel/ch341-oot/Module.symvers
+.tmp_versions/
+
+__pycache__/
+*.pyc
+build/
+install/
+log/
+
+# Ouster driver dumps sensor metadata into whatever directory it is launched
+# from. Machine-specific, regenerated on every run — not source.
+*-metadata.json
+
+# rosbags, maps and other capture output
+*.mcap
+*.db3
+*.pcd
+*.bag
