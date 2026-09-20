@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<!-- Drop-in for gokart_vehicle_launch/launch/vehicle_interface.launch.xml,
+     which is currently an empty shell. Autoware includes that file when
+     launch_vehicle_interface:=true (the default). -->
+<launch>
+  <arg name="vehicle_id" default="$(env VEHICLE_ID default)"/>
+  <arg name="port" default="/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0"/>
+
+  <!-- Authority gates. Ordered by which actuator can ADD energy:
+       steering, then brake, then throttle. All default false. -->
+  <arg name="enable_steering" default="false"/>
+  <arg name="enable_brake"    default="false"/>
+  <arg name="enable_throttle" default="false"/>
+
+  <node pkg="gokart_vehicle_interface" exec="vehicle_interface"
+        name="gokart_vehicle_interface" output="screen">
+    <param name="port" value="$(var port)"/>
+    <param name="enable_steering" value="$(var enable_steering)"/>
+    <param name="enable_brake"    value="$(var enable_brake)"/>
+    <param name="enable_throttle" value="$(var enable_throttle)"/>
+    <param from="$(find-pkg-share gokart_vehicle_interface)/config/vehicle_interface.param.yaml"/>
+  </node>
+</launch>

@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+"""Autoware <-> ESP32 vehicle interface for the go-kart.
+
+Replaces vehicle_interface_stub.py, which fabricated vehicle status from NDT
+pose and commanded nothing.
+
+SUBSCRIBES (Autoware -> vehicle)
+    /control/command/control_cmd   autoware_control_msgs/Control
+    /control/command/gear_cmd      autoware_vehicle_msgs/GearCommand
+    /filter/velocity               geometry_msgs/Vector3Stamped   (Xsens INS)
+    /imu/data                      sensor_msgs/Imu                (Xsens)
+
+PUBLISHES (vehicle -> Autoware), 50 Hz
+    /vehicle/status/velocity_status  VelocityReport
+    /vehicle/status/steering_status  SteeringReport
+    /vehicle/status/control_mode     ControlModeReport
+    /vehicle/status/gear_status      GearReport
+
+SERVES
+    /control/control_mode_request    autoware_vehicle_msgs/srv/ControlModeCommand
+
+  ^ That service is not optional. operation_mode_transition_manager is a CLIENT
+    of it, and without a server Autoware will never grant AUTONOMOUS no matter
+    how correct everything else is. The old stub just asserted AUTONOMOUS
+    unconditionally, which is why it was never a route to real autonomy.
+
+AUTHORITY STAGING
+    Steering, then brake, then throttle -- ordered by which actuator can ADD
+    energy. Throttle is last because if it ever sticks on, the brake is the only
+    mitigation, so brake authority must be proven first. Gated by parameters
+    below; all three default OFF.
+"""
+from __future__ import annotations
+
+import math
+import time
+
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
+
+from geometry_msgs.msg import Vector3Stamped
+from sensor_msgs.msg import Imu
+from autoware_control_msgs.msg import Control
+from autoware_vehicle_msgs.msg import (
+    VelocityReport, SteeringReport, ControlModeReport, GearReport, GearCommand,
+)
+from autoware_vehicle_msgs.srv import ControlModeCommand
+
+from .esp32_link import (
+    Esp32Link, MODE_ANGLE, MODE_DUTY, JMODE_AUTO, JMODE_FAULT, FAULT_NAME,
+)
+
+
+class GokartVehicleInterface(Node):
+
+    def __init__(self):
+        super().__init__('gokart_vehicle_interface')
+
+        # ---- parameters -------------------------------------------------
+        self.declare_parameter('port', '/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0')
+        self.declare_parameter('baud', 115200)
+        self.declare_parameter('rate_hz', 50.0)
+        self.declare_parameter('command_timeout', 0.5)
+
+        # PLACEHOLDER geometry -- swap when the kart is measured.
+        # vehicle_info.param.yaml is still byte-identical to Autoware's sample
+        # Lexus, so every one of these is wrong for this vehicle.
+        self.declare_parameter('steering_ratio', 1.0)      # shaft deg -> tire deg
+        # D-37. PER-SIDE ratios. The linkage is asymmetric: 4.457:1 left and
+        # 4.983:1 right, measured 2026-09-15 (VEH-09). A single mean of 4.72 is
+        # ~5.6% wrong on each side, which at full lock is 6 deg of SHAFT error --
+        # enough to drive into an end stop on one side and fall short on the
+        # other. Sign convention is POSITIVE = LEFT throughout.
+        self.declare_parameter('steering_ratio_left', 4.457)
+        self.declare_parameter('steering_ratio_right', 4.983)
+        # Steering is ASYMMETRIC on this vehicle -- it reaches further one way
+        # than the other. Autoware's vehicle_info has only ONE max_steer_angle,
+        # so a single symmetric clamp would let it command an angle the kart
+        # physically cannot reach on the shorter side. Clamp each side.
+        # Both default to the old symmetric value until T06/T07 measure them.
+        self.declare_parameter('max_tire_angle', 0.70)     # rad, Lexus value
+        self.declare_parameter('max_tire_angle_left', 0.70)   # PLACEHOLDER: measure T06
+        self.declare_parameter('max_tire_angle_right', 0.70)  # PLACEHOLDER: measure T07
+        self.declare_parameter('steer_sign', 1.0)          # flip if inverted
+        # D-31. We have NO WHEEL ENCODER, so speed comes from the Xsens INS,
+        # and at standstill that is pure GNSS noise: measured 2026-09-15 with
+        # the kart parked, /filter/velocity horizontal components wandered
+        # +/-0.10 m/s and the projection onto heading gave -0.004 .. -0.154
+        # (median -0.073). Reporting that as motion is not just untidy, it
+        # BLOCKS LOCALIZATION: pose_initializer refuses to set an initial pose
+        # unless the vehicle has been stopped for stop_check_duration (3 s),
+        # so every RViz "2D Pose Estimate" click was rejected with
+        #   success=False, code=1, 'The vehicle is not stopped.'
+        # and NDT could never start.
+        # Below this threshold we cannot distinguish creep from noise, so
+        # reporting exactly 0 is the honest answer. 0.15 m/s is 0.34 mph --
+        # far below the 1 mph we drive and the 3 mph cap.
+        self.declare_parameter('velocity_deadband', 0.15)   # m/s
+        # D-32. If /filter/velocity STOPS, the last value must NOT be
+        # republished forever. On 2026-09-15 the MTi's INS dropped out of
+        # GNSS-fusion mode (filter_mode 0, which happens when the vehicle sits
+        # still -- it cannot observe heading or velocity without motion) and
+        # /filter/velocity, /filter/twist, /filter/positionlla and /gnss_pose
+        # all went to 0 Hz while /imu/data and /filter/quaternion kept running.
+        # We then published a FROZEN -0.2096 m/s at 50 Hz, identical across 501
+        # samples. A stale velocity is worse than none: the EKF fuses it, the
+        # planner believes it, and pose_initializer refuses to initialise
+        # because the vehicle "is not stopped" forever.
+        self.declare_parameter('velocity_timeout', 0.5)     # s
+
+        # Authority gates. All OFF by default -- opt in per stage.
+        self.declare_parameter('enable_steering', False)
+        self.declare_parameter('enable_brake', False)
+        self.declare_parameter('enable_throttle', False)
+
+        # Longitudinal: crude open-loop map until a throttle sweep exists.
+        # Two measured points only: 1.14 V starts the motor, 1.66 V ~ 4 m/s.
+        self.declare_parameter('max_speed', 4.0)           # m/s at throttle 1.0
+        self.declare_parameter('brake_gain', 0.5)          # per m/s^2 of decel
+
+        # D-22. THE ESC WILL NOT FOLLOW A THROTTLE STEP. Measured 2026-09-08:
+        # 0.02 throttle steps (~0.09 V at the DAC) held 2.2 s each produced NO
+        # wheel motion at all, up to 0.30 throttle. A CONTINUOUS ramp through the
+        # same voltages turned the wheel at 1.21 V. Without a limiter here,
+        # Autoware's longitudinal output reaches the DAC as steps and is silently
+        # ignored -- which would present as "the kart will not accelerate under
+        # autonomy" and be blamed on the DAC or the ESC.
+        #
+        # 0.40 units/s is ~0.28 V/s in the linear region (0.693 V per throttle
+        # unit above 0.25). The ramps that DID work were 0.22 V/s; a step is
+        # effectively infinite. Full throttle from rest takes ~2.5 s, which on a
+        # 7 mph vehicle is unhurried rather than sluggish.
+        self.declare_parameter('max_throttle_rate', 0.40)   # throttle units/s
+
+        # D-20. THE ESC MUST SEE A BRAKE PRESS BEFORE IT WILL ACCEPT THROTTLE.
+        # Operator, 2026-09-08: press the brake once to arm, release, then
+        # throttle works; while the brake is HELD the acceleration signal is cut.
+        # Neither the firmware nor this node modelled it, so after a power cycle
+        # the Jetson could command throttle and get NOTHING -- a failure that
+        # looks exactly like a dead DAC or a broken I2C link.
+        #
+        # DO NOT REMOVE THIS AS A STRAY BRAKE COMMAND. It is load-bearing.
+        self.declare_parameter('throttle_arm_brake_s', 1.5)
+        self.declare_parameter('throttle_arm_release_s', 0.5)
+
+        self.port = self.get_parameter('port').value
+        self.rate = float(self.get_parameter('rate_hz').value)
+        self.cmd_timeout = float(self.get_parameter('command_timeout').value)
+
+        # ---- state -------------------------------------------------------
+        self.last_cmd: Control | None = None
+        self.last_cmd_time = 0.0
+        self.gear = GearReport.DRIVE
+        self.requested_mode = ControlModeReport.MANUAL
+        self.velocity = 0.0          # m/s, signed, along heading
+        self.yaw_rate = 0.0
+        self.heading = None          # from IMU orientation, for signing
+        self.throttle_out = 0.0      # rate-limited, what actually goes on the wire
+        self.throttle_armed = False  # has the ESC seen its brake press?
+        self.arm_started = None      # wall time the arming sequence began
+        self.last_tick = None
+        self._vel_warned = False
+
+        self._vel_stale_warned = False
+        self.last_velocity_time = 0.0
+        # ---- serial link ---------------------------------------------------
+        self.link = Esp32Link(self.port, int(self.get_parameter('baud').value))
+        try:
+            self.link.open()
+            self.get_logger().info(f'ESP32 link open on {self.port}')
+        except Exception as e:
+            self.get_logger().error(f'cannot open {self.port}: {e}')
+            raise
+
+        # ---- QoS ------------------------------------------------------------
+        # Status topics: component_state_monitor requires RELIABLE / VOLATILE
+        # depth 1, and warns below 5 Hz, errors below 1 Hz. We publish at 50.
+        status_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+            history=HistoryPolicy.KEEP_LAST,
+        )
+        # vehicle_cmd_gate publishes TRANSIENT_LOCAL depth 1.
+        cmd_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            history=HistoryPolicy.KEEP_LAST,
+        )
+        sensor_qos = QoSProfile(
+            depth=10,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+        )
+
+        # ---- interfaces -----------------------------------------------------
+        self.create_subscription(Control, '/control/command/control_cmd',
+                                 self.on_control_cmd, cmd_qos)
+        self.create_subscription(GearCommand, '/control/command/gear_cmd',
+                                 self.on_gear_cmd, cmd_qos)
+        self.create_subscription(Vector3Stamped, '/filter/velocity',
+                                 self.on_velocity, sensor_qos)
+        self.create_subscription(Imu, '/imu/data', self.on_imu, sensor_qos)
+
+        self.pub_vel = self.create_publisher(
+            VelocityReport, '/vehicle/status/velocity_status', status_qos)
+        self.pub_steer = self.create_publisher(
+            SteeringReport, '/vehicle/status/steering_status', status_qos)
+        self.pub_mode = self.create_publisher(
+            ControlModeReport, '/vehicle/status/control_mode', status_qos)
+        self.pub_gear = self.create_publisher(
+            GearReport, '/vehicle/status/gear_status', status_qos)
+
+        self.srv_mode = self.create_service(
+            ControlModeCommand, '/control/control_mode_request',
+            self.on_control_mode_request)
+
+        self.timer = self.create_timer(1.0 / self.rate, self.tick)
+        self.get_logger().info(
+            'vehicle interface up. authority: '
+            f"steer={self.get_parameter('enable_steering').value} "
+            f"brake={self.get_parameter('enable_brake').value} "
+            f"throttle={self.get_parameter('enable_throttle').value}")
+
+    # ---- subscriptions ------------------------------------------------------
+    def on_control_cmd(self, msg: Control) -> None:
+        # The gate publishes TRANSIENT_LOCAL depth 1, so on connect we receive
+        # one LATCHED command that may be arbitrarily old. Acting on it would
+        # mean obeying a stale setpoint at startup.
+        age = self._stamp_age(msg.stamp)
+        if age is not None and age > self.cmd_timeout:
+            self.get_logger().warn(
+                f'ignoring stale latched control_cmd ({age:.1f}s old)',
+                throttle_duration_sec=5.0)
+            return
+        self.last_cmd = msg
+        self.last_cmd_time = time.time()
+
+    def on_gear_cmd(self, msg: GearCommand) -> None:
+        self.gear = msg.command
+
+    def on_velocity(self, msg: Vector3Stamped) -> None:
+        """Xsens INS velocity, ENU. Project onto heading to get a SIGNED speed.
+
+        Never use hypot()/norm here. The Ouster is mounted 180 deg from the
+        direction of travel, and an unsigned speed told the EKF the kart was
+        moving forward while it moved backward -- the bug that cost a day and
+        took NVTL from 1.77 to 3.11 once fixed.
+        """
+        # NOTE vz is deliberately ignored, not just unused: at standstill on
+        # 2026-09-15 it read a steady -0.327 m/s, i.e. the INS claiming the
+        # kart sinks at 33 cm/s. GNSS vertical velocity is far noisier than
+        # horizontal and we do not need it -- but never fold it into a norm.
+        vx, vy = msg.vector.x, msg.vector.y
+        if self.heading is None:
+            self.velocity = math.hypot(vx, vy)   # unsigned until heading known
+            if not self._vel_warned:
+                self.get_logger().warn(
+                    'no IMU heading yet -- velocity is UNSIGNED, do not drive')
+                self._vel_warned = True
+            return
+        v = vx * math.cos(self.heading) + vy * math.sin(self.heading)
+        # D-31 deadband -- see the parameter declaration for why.
+        dead = float(self.get_parameter('velocity_deadband').value)
+        self.velocity = 0.0 if abs(v) < dead else v
+        self.last_velocity_time = time.time()      # D-32 staleness watchdog
+
+    def _velocity_or_zero(self) -> float:
+        """D-32. Report 0 and warn if the INS velocity stream has gone quiet.
+
+        Never repeat the last reading: see the velocity_timeout declaration.
+        """
+        age = time.time() - self.last_velocity_time
+        if age > float(self.get_parameter('velocity_timeout').value):
+            if not self._vel_stale_warned:
+                self.get_logger().warn(
+                    f'/filter/velocity stale for {age:.1f}s -- reporting 0. '
+                    'The Xsens INS leaves GNSS-fusion mode when stationary '
+                    '(filter_mode 0); DRIVE A FEW METRES to bring it back.')
+                self._vel_stale_warned = True
+            return 0.0
+        self._vel_stale_warned = False
+        return float(self.velocity)
+
+    def on_imu(self, msg: Imu) -> None:
+        self.yaw_rate = msg.angular_velocity.z
+        q = msg.orientation
+        self.heading = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                                  1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+    # ---- service ------------------------------------------------------------
+    def on_control_mode_request(self, req, resp):
+        """operation_mode_transition_manager calls this to engage autonomy."""
+        want = req.mode
+        if want == ControlModeCommand.Request.AUTONOMOUS:
+            ok, why = self._can_engage()
+            if not ok:
+                self.get_logger().warn(f'AUTONOMOUS refused: {why}')
+                resp.success = False
+                return resp
+            self.requested_mode = ControlModeReport.AUTONOMOUS
+            self.get_logger().info('AUTONOMOUS granted')
+        else:
+            # Requesting MANUAL is also the RESET gesture. A latched ESP32 fault
+            # could previously only be cleared by power-cycling the board --
+            # nothing on this side ever sent the '$X' frame. Recovery is now two
+            # DELIBERATE steps: ask for MANUAL to clear, then ask for AUTONOMOUS
+            # to engage. It is never cleared silently as a side effect of asking
+            # for autonomy, and the firmware still refuses unless the pad is
+            # centred, connected and the angle reads valid -- so a fault whose
+            # cause is still present cannot be cleared away.
+            t, _ = self.link.state()
+            if t.fault:
+                self.get_logger().warn(
+                    f'clearing latched ESP32 fault '
+                    f'({FAULT_NAME.get(t.fault, t.fault)}) on MANUAL request')
+                for _ in range(5):
+                    self.link.send_clear()
+            self.requested_mode = ControlModeReport.MANUAL
+            self.get_logger().info('MANUAL')
+        resp.success = True
+        return resp
+
+    def _can_engage(self) -> tuple[bool, str]:
+        if not self.get_parameter('enable_steering').value:
+            return False, 'steering authority disabled (enable_steering:=false)'
+        if not self.link.fresh(0.3):
+            return False, 'no fresh ESP32 telemetry'
+        t, _ = self.link.state()
+        if t.fault:
+            return False, f'ESP32 latched fault: {FAULT_NAME.get(t.fault)}'
+        if not t.pad_active:
+            # Say WHAT we saw, not just that it failed. flags=None means no
+            # telemetry has been parsed at all; flags=0 means the ESP32 is
+            # talking but reports the pad as absent (its own 100 ms staleness
+            # check), which is a Bluetooth problem, not a wiring one.
+            return False, (f'Xbox pad not connected (safety override). '
+                           f'flags={t.flags} mode={t.mode} fault={t.fault} '
+                           f'axis={t.axis} seq={t.seq}')
+        if self.heading is None:
+            return False, 'no IMU heading -- velocity sign unknown'
+        return True, ''
+
+    # ---- main loop ----------------------------------------------------------
+    def tick(self) -> None:
+        t, _ = self.link.state()
+        # Heartbeat log so the pad/link state is visible without stealing the
+        # serial port from this node -- every other tool that opens ttyUSB2
+        # reboots the ESP32 and drops the pad.
+        self.get_logger().info(
+            f'link: pad={"Y" if t.pad_active else "n"} flags={t.flags} '
+            f'mode={t.mode} fault={t.fault} axis={t.axis} '
+            f'centred={"Y" if (t.axis is not None and abs(t.axis) <= 60) else "n"} '
+            f'angle={t.angle_deg} adc={t.steer_adc}',
+            throttle_duration_sec=2.0)
+        fresh_link = self.link.fresh(0.3)
+
+        # ESP32 owns the real arbitration; we mirror it. If it dropped out of
+        # AUTO -- pad deflected, fault latched -- our request is void.
+        if t.mode is not None and t.mode != JMODE_AUTO:
+            if self.requested_mode == ControlModeReport.AUTONOMOUS and \
+                    t.mode == JMODE_FAULT:
+                self.get_logger().error(
+                    f'ESP32 FAULT ({FAULT_NAME.get(t.fault)}) -- dropping to MANUAL')
+                self.requested_mode = ControlModeReport.MANUAL
+
+        engaged = (self.requested_mode == ControlModeReport.AUTONOMOUS
+                   and fresh_link)
+
+        cmd_fresh = (self.last_cmd is not None and
+                     (time.time() - self.last_cmd_time) < self.cmd_timeout)
+
+        steer_cmd = 0.0
+        throttle_cmd = 0.0
+        brake_cmd = 0.0
+
+        if engaged and cmd_fresh:
+            lat = self.last_cmd.lateral
+            lon = self.last_cmd.longitudinal
+
+            sign = float(self.get_parameter('steer_sign').value)
+            # + is LEFT. Clamp each direction against its own measured limit.
+            lim_l = float(self.get_parameter('max_tire_angle_left').value)
+            lim_r = float(self.get_parameter('max_tire_angle_right').value)
+            want = sign * lat.steering_tire_angle
+            steer_cmd = min(want, lim_l) if want >= 0.0 else max(want, -lim_r)
+            # D-37. CONVERT TIRE -> SHAFT BEFORE SENDING.
+            # The ESP32 closes its loop on the measured SHAFT angle:
+            #     target_deg = cmd_rad * 180/pi;  err = target_deg - angle_deg
+            # with NO ratio anywhere in the firmware. Sending a tire angle
+            # therefore drove the SHAFT to that number: commanded 22.5 deg of
+            # tire, the shaft went to 21.5 deg and the tire reached only
+            # 4.96 deg -- a fifth of what was asked (measured 2026-09-15,
+            # jacked). Path tracking would have failed on the ground with no
+            # error reported anywhere.
+            steer_shaft = steer_cmd * self._ratio_for(steer_cmd)
+            if abs(want - steer_cmd) > 1e-3:
+                self.get_logger().warn(
+                    f'steering clamped: wanted {math.degrees(want):+.1f} deg, '
+                    f'limit {math.degrees(lim_l if want >= 0 else -lim_r):+.1f} deg',
+                    throttle_duration_sec=2.0)
+
+            throttle_cmd, brake_cmd = self._longitudinal(lon)
+        elif engaged and not cmd_fresh:
+            # Engaged but Autoware went quiet: coast and brake gently rather
+            # than hold the last setpoint.
+            brake_cmd = 0.3
+            self.get_logger().warn('control_cmd stale while engaged',
+                                   throttle_duration_sec=2.0)
+
+        throttle_enabled = bool(self.get_parameter('enable_throttle').value)
+
+        # ---- D-20 ARMING --------------------------------------------------
+        # The ESC needs one brake press before it will accept throttle. Do it
+        # once on entering AUTO with throttle authority, and command NO throttle
+        # until it is done -- while the brake is applied the throttle signal is
+        # cut anyway, so commanding both would achieve nothing.
+        if not (engaged and throttle_enabled):
+            self.throttle_armed = False        # re-arm on every re-engage
+            self.arm_started = None
+        elif not self.throttle_armed:
+            hold = float(self.get_parameter('throttle_arm_brake_s').value)
+            rel = float(self.get_parameter('throttle_arm_release_s').value)
+            if self.arm_started is None:
+                self.arm_started = time.time()
+                self.get_logger().info(
+                    'arming throttle: brake pulse (the ESC will not accept '
+                    'throttle until it has seen one)')
+            el = time.time() - self.arm_started
+            if el < hold:
+                brake_cmd, throttle_cmd = 1.0, 0.0
+            elif el < hold + rel:
+                brake_cmd, throttle_cmd = 0.0, 0.0
+            else:
+                self.throttle_armed = True
+                self.get_logger().info('throttle ARMED')
+
+        # ---- D-22 RATE LIMIT ----------------------------------------------
+        now = time.time()
+        dt = (now - self.last_tick) if self.last_tick else (1.0 / self.rate)
+        self.last_tick = now
+        dt = min(max(dt, 1e-3), 0.2)
+        step = float(self.get_parameter('max_throttle_rate').value) * dt
+        want = throttle_cmd if (throttle_enabled and self.throttle_armed) else 0.0
+        # Ramp UP at the limited rate. Ramp DOWN immediately: slowing must never
+        # be rate limited, only speeding up.
+        if want > self.throttle_out:
+            self.throttle_out = min(want, self.throttle_out + step)
+        else:
+            self.throttle_out = want
+
+        try:
+            self.link.send_command(
+                steer_shaft,
+                self.throttle_out,
+                brake_cmd if self.get_parameter('enable_brake').value else 0.0,
+                mode=MODE_ANGLE,
+                arm=engaged,
+                auto=engaged,
+                brake_auth=bool(self.get_parameter('enable_brake').value),
+                throttle_auth=bool(self.get_parameter('enable_throttle').value),
+            )
+        except Exception as e:
+            self.get_logger().error(f'serial write failed: {e}',
+                                    throttle_duration_sec=2.0)
+
+        self._publish_status(t)
+
+    def _longitudinal(self, lon) -> tuple[float, float]:
+        """Map Autoware's longitudinal command to throttle/brake in 0..1.
+
+        Open loop and crude on purpose: there is no validated throttle->speed
+        model yet, only two points (1.14 V starts the motor, 1.66 V ~ 4 m/s).
+        Replace with a closed loop on /filter/velocity once a sweep exists.
+        """
+        max_speed = float(self.get_parameter('max_speed').value)
+        target_v = lon.velocity
+        accel = lon.acceleration if lon.is_defined_acceleration else 0.0
+
+        if target_v <= 0.05 and accel <= 0.0:
+            # Commanded stop. Brake proportional to requested deceleration.
+            brake = min(1.0, abs(accel) * float(self.get_parameter('brake_gain').value))
+            return 0.0, max(brake, 0.2)
+
+        err = target_v - self.velocity
+        throttle = max(0.0, min(1.0, target_v / max(0.1, max_speed)))
+        if err < -0.5:                       # overspeed -> ease off, then brake
+            throttle = 0.0
+            return 0.0, min(1.0, -err * 0.2)
+        return throttle, 0.0
+
+    def _publish_status(self, t) -> None:
+        now = self.get_clock().now().to_msg()
+
+        v = VelocityReport()
+        v.header.stamp = now
+        v.header.frame_id = 'base_link'      # required by Autoware
+        v.longitudinal_velocity = self._velocity_or_zero()   # D-32
+        v.lateral_velocity = 0.0
+        v.heading_rate = float(self.yaw_rate)
+        self.pub_vel.publish(v)
+
+        s = SteeringReport()
+        s.stamp = now
+        s.steering_tire_angle = float(self._measured_tire_angle(t))
+        self.pub_steer.publish(s)
+
+        m = ControlModeReport()
+        m.stamp = now
+        if t.mode == JMODE_AUTO and self.requested_mode == ControlModeReport.AUTONOMOUS:
+            m.mode = ControlModeReport.AUTONOMOUS
+        elif t.mode == JMODE_FAULT:
+            m.mode = ControlModeReport.DISENGAGED
+        else:
+            m.mode = ControlModeReport.MANUAL
+        self.pub_mode.publish(m)
+
+        g = GearReport()
+        g.stamp = now
+        g.report = self.gear
+        self.pub_gear.publish(g)
+
+    def _ratio_for(self, signed_angle: float) -> float:
+        """Shaft-per-tire ratio for the side being asked for. POSITIVE = LEFT.
+
+        Falls back to the symmetric steering_ratio if the per-side parameters
+        are left at zero, so an old config cannot silently produce a ratio of 0.
+        """
+        left = float(self.get_parameter('steering_ratio_left').value)
+        right = float(self.get_parameter('steering_ratio_right').value)
+        r = left if signed_angle >= 0.0 else right
+        if r <= 1e-6:
+            r = float(self.get_parameter('steering_ratio').value)
+        return max(1e-6, r)
+
+    def _measured_tire_angle(self, t) -> float:
+        """Shaft angle (deg, from $T) -> tire angle (rad).
+
+        MEASURED 2026-09-15 (VEH-09): 4.457:1 left, 4.983:1 right. Autoware's
+        MPC consumes this, so the number matters on the ground.
+        """
+        if t.angle_deg is None:
+            return 0.0
+        sign = float(self.get_parameter('steer_sign').value)
+        shaft = sign * math.radians(t.angle_deg)
+        # D-37: divide by the ratio for the side we are actually ON.
+        return shaft / self._ratio_for(shaft)
+
+    def _stamp_age(self, stamp) -> float | None:
+        try:
+            secs = stamp.sec + stamp.nanosec * 1e-9
+            if secs <= 0:
+                return None
+            now = self.get_clock().now().nanoseconds * 1e-9
+            return now - secs
+        except Exception:
+            return None
+
+    def shutdown(self) -> None:
+        """Insist on a safe state. The ESP32 also faults on its own if we simply
+        stop, but saying it explicitly is cheaper than relying on that."""
+        try:
+            for _ in range(10):
+                self.link.send_safe()
+                time.sleep(0.02)
+        except Exception:
+            pass
+        self.link.close()
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = None
+    try:
+        node = GokartVehicleInterface()
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if node is not None:
+            node.shutdown()
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,70 @@
+/**:
+  ros__parameters:
+    baud: 115200
+    rate_hz: 50.0
+    command_timeout: 0.5
+
+    # ---- PLACEHOLDER GEOMETRY -------------------------------------------
+    # Every value below is a guess and is known to be wrong for this vehicle.
+    # vehicle_info.param.yaml is still byte-identical to Autoware's sample
+    # Lexus. Swap these together when the kart is measured.
+    #
+    #   steering_ratio  shaft degrees per tire degree. 1.0 means the reported
+    #                   "tire angle" is really shaft angle -- fine on a bench,
+    #                   wrong on the ground, and the MPC consumes it.
+    #   max_tire_angle  Lexus value, rad.
+    #   steer_sign      flip to -1.0 if commanded left steers right.
+    # MEASURED 2026-09-15, R20260915-lock. Four driven full-lock circles,
+    # radius from an NDT-pose circle fit, tire angle = atan(wheel_base/R).
+    #
+    # THE LINKAGE IS GENUINELY ASYMMETRIC, two ways that compound:
+    #   shaft travel   100.1 deg left vs 82.6 deg right   -> 19.2% asymmetric
+    #   shaft->tire    4.457:1 left    vs 4.983:1 right    -> 11.1% asymmetric
+    #   resulting tire 22.50 deg left  vs 16.77 deg right  -> 29.2% asymmetric
+    # A SINGLE steering_ratio therefore cannot describe this vehicle. 4.72 is
+    # the mean and is wrong by about 5.6% on each side; at full lock that is
+    # ~1.3 deg of reported-angle error, just inside VIF-08's 2 deg target.
+    # Per-side ratios would be better and the node does not support them yet.
+    steering_ratio: 4.72       # fallback only; the per-side values below win
+    #   steering_ratio_left / _right  shaft deg per tire deg, MEASURED
+    #   2026-09-15 (VEH-09). Used BOTH ways: multiply a commanded tire angle
+    #   to get the shaft angle the ESP32 actually closes its loop on, and
+    #   divide the measured shaft angle to report a true tire angle.
+    #   The mean 4.72 is ~5.6% wrong per side = 6 deg of shaft at full lock.
+    steering_ratio_left:  4.457
+    steering_ratio_right: 4.983
+    max_tire_angle: 0.2927     # superseded by the per-side limits below
+    steer_sign: 1.0            # PLACEHOLDER — verify direction on the bench
+
+    #   velocity_deadband  m/s. Below this, report exactly 0. No wheel encoder
+    #   exists, so speed comes from the Xsens INS and at standstill that is
+    #   GNSS noise (measured -0.004..-0.154 m/s parked, 2026-09-15). Reporting
+    #   noise as motion made pose_initializer reject every initial pose with
+    #   'The vehicle is not stopped.', so NDT could never start (D-31).
+    velocity_deadband: 0.15
+
+    #   max_tire_angle_left / _right  rad. THE ASYMMETRIC CLAMP -- the only
+    #   place left and right can differ, because Autoware's vehicle_info takes
+    #   a single symmetric max_steer_angle.
+    #
+    #   LEFT 0.3928 rad (22.50 deg) is SOLID: two independent full circles gave
+    #   22.50 and 22.41 deg, 0.10 deg apart, from NDT circle fits whose residual
+    #   was 2.9 cm -- at NDT's own noise floor.
+    #
+    #   RIGHT 0.2927 rad (16.77 deg) is a LOWER BOUND, deliberately. Both right
+    #   arcs had NDT circle-fit residuals of 79 and 99 cm, 25x worse than the
+    #   left, so those fits were rejected and the value came from R = v/omega.
+    #   Calibrating v/omega against the good left circle fits shows it
+    #   OVERSTATES radius by 6.9%, which UNDERSTATES the tire angle: corrected,
+    #   the right lock is nearer 17.4-17.9 deg. Left low on purpose -- a clamp
+    #   that is too tight costs turning circle, one that is too loose lets
+    #   Autoware command past a mechanical stop. RE-MEASURE the right side.
+    max_tire_angle_left:  0.3928   # 22.50 deg  MEASURED
+    max_tire_angle_right: 0.2927   # 16.77 deg  LOWER BOUND, re-measure
+
+    # ---- LONGITUDINAL ----------------------------------------------------
+    # Open loop. Only two measured points exist: DAC 1.14 V starts the motor,
+    # 1.66 V is roughly 4 m/s from a field calibration. Replace with a closed
+    # loop on /filter/velocity once a proper throttle sweep exists.
+    max_speed: 4.0             # PLACEHOLDER
+    brake_gain: 0.5            # PLACEHOLDER
