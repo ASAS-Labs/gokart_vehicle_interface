@@ -13,7 +13,7 @@
     #                   "tire angle" is really shaft angle -- fine on a bench,
     #                   wrong on the ground, and the MPC consumes it.
     #   max_tire_angle  Lexus value, rad.
-    #   steer_sign      flip to -1.0 if commanded left steers right.
+    #   steer_sign      +1.0 = commanded positive steers LEFT. VERIFIED, see below.
     # MEASURED 2026-09-15, R20260915-lock. Four driven full-lock circles,
     # radius from an NDT-pose circle fit, tire angle = atan(wheel_base/R).
     #
@@ -34,7 +34,22 @@
     steering_ratio_left:  4.457
     steering_ratio_right: 4.983
     max_tire_angle: 0.2927     # superseded by the per-side limits below
-    steer_sign: 1.0            # PLACEHOLDER — verify direction on the bench
+    # VERIFIED 2026-09-08, wheels clear, BY EYE -- not a placeholder, whatever
+    # this line used to say. Commanded a 0 -> +85 deg ramp; reported settled
+    # +83.5 deg at ADC 2150, mode=1 stable throughout, and THE WHEELS TURNED
+    # LEFT. Positive commands left, matching Autoware's REP-103 convention.
+    #
+    # The full direction chain, which is nowhere else stated in one place:
+    #   rising ADC count           = LEFT   (voltmeter at the locks, 2026-08-20)
+    #   positive duty LOWERS count          (STEERING_DUTY_POS_LOWERS_COUNT = 1)
+    #   therefore POSITIVE DUTY   = RIGHT
+    #   and Autoware-positive (left) requires NEGATIVE duty.
+    # Corroborated: in the 2026-09-22 angle sweep, positive shaft targets are
+    # driven with negative duty (+2.00 -> -0.224, +4.00 -> -0.445).
+    #
+    # This stayed labelled PLACEHOLDER for three weeks after it was measured,
+    # and was still being treated as an open question on 2026-09-30.
+    steer_sign: 1.0
 
     #   velocity_deadband  m/s. Below this, report exactly 0. No wheel encoder
     #   exists, so speed comes from the Xsens INS and at standstill that is

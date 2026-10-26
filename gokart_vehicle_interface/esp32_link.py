@@ -75,7 +75,7 @@ class Telemetry:
 
     __slots__ = ('seq', 'mode', 'angle_deg', 'duty', 'axis', 'pad_throttle',
                  'flags', 'fault', 'crc_errors', 'steer_adc', 'brake_adc',
-                 'brake_cmd', 'brake_fault', 'stamp')
+                 'brake_cmd', 'brake_fault', 'cruise_v', 'dac_v', 'stamp')
 
     def __init__(self):
         for f in self.__slots__:
@@ -220,6 +220,12 @@ class Esp32Link:
             t.brake_adc = int(f[10]) if len(f) > 10 else None
             t.brake_cmd = int(f[11]) if len(f) > 11 else None
             t.brake_fault = bool(int(f[12])) if len(f) > 12 else None
+            t.cruise_v = float(f[13]) if len(f) > 13 else None
+            # Field 15, added 2026-10-01: the ACTUAL DAC voltage. Field 6 used
+            # to be the pad throttle and read 0 while Autoware drove; it is now
+            # the effective value, and this is the physical quantity item 17
+            # grades against the measured 1.14-1.66 V band.
+            t.dac_v = float(f[14]) if len(f) > 14 else None
         except (ValueError, IndexError):
             self.rx_bad += 1
             return

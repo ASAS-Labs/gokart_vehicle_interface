@@ -42,6 +42,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPo
 from geometry_msgs.msg import Vector3Stamped
 from sensor_msgs.msg import Imu
 from autoware_control_msgs.msg import Control
+from std_msgs.msg import Float32, Int32
 from autoware_vehicle_msgs.msg import (
     VelocityReport, SteeringReport, ControlModeReport, GearReport, GearCommand,
 )
@@ -210,6 +211,35 @@ class GokartVehicleInterface(Node):
             SteeringReport, '/vehicle/status/steering_status', status_qos)
         self.pub_mode = self.create_publisher(
             ControlModeReport, '/vehicle/status/control_mode', status_qos)
+        # RAW SHAFT DEBUG, added 2026-10-01 for the D-37 regression.
+        # /vehicle/status/steering_status carries the TIRE angle, which this node
+        # derives from the shaft by dividing by the per-side ratio -- while the
+        # command path multiplies by that same ratio. So checking the reported
+        # tire angle against the commanded one CANNOT detect a ratio fault: the
+        # two errors cancel and it agrees by construction. D-37 was exactly that
+        # class of bug (commanded 22.5 deg of tire, tire reached 4.96) and it was
+        # invisible from ROS for the same reason.
+        #
+        # The shaft is the independent witness. At +10 deg of tire the shaft must
+        # sit near +44.6 deg (x4.457 left); if the ratio is being skipped it
+        # parks at +10. Those are 331 vs 74 ADC counts from centre -- not a
+        # judgement call.
+        self.pub_shaft = self.create_publisher(
+            Float32, '/vehicle/debug/steer_shaft_deg', 10)
+        self.pub_adc = self.create_publisher(
+            Int32, '/vehicle/debug/steer_adc', 10)
+        # Item 16 needs the brake pot over ROS for the same reason item 15
+        # needed the shaft: the interface owns /dev/ttyUSB2, so $T cannot be
+        # read alongside it, and a value derived from the command is circular.
+        self.pub_brake_raw = self.create_publisher(
+            Int32, '/vehicle/debug/brake_adc', 10)
+        self.pub_brake_cmd = self.create_publisher(
+            Float32, '/vehicle/debug/brake_cmd', 10)
+        # The DAC voltage the ESC actually sees. Item 17 grades against the
+        # measured 1.14-1.66 V band, and until 2026-10-01 nothing carried it.
+        self.pub_dac = self.create_publisher(
+            Float32, '/vehicle/debug/dac_v', 10)
+
         self.pub_gear = self.create_publisher(
             GearReport, '/vehicle/status/gear_status', status_qos)
 
@@ -375,6 +405,22 @@ class GokartVehicleInterface(Node):
         steer_cmd = 0.0
         throttle_cmd = 0.0
         brake_cmd = 0.0
+        # D-54, fixed 2026-09-30. steer_shaft was assigned ONLY inside the
+        # `engaged and cmd_fresh` branch below but is read unconditionally when
+        # the frame is built, so every other path raised
+        #   NameError: local variable 'steer_shaft' referenced before assignment
+        # and the serial write was abandoned. THE $C FRAME IS THE HEARTBEAT, so
+        # the ESP32 received NOTHING -- not a command, not a keepalive -- from
+        # this node in any state except fully engaged with a fresh control_cmd.
+        # Introduced alongside the D-37 tire->shaft conversion on 2026-09-15 and
+        # live ever since; $T came back with seq=0 the whole time, which is the
+        # symptom anyone could have read off the wire.
+        #
+        # It logged 'serial write failed' at ERROR every cycle and was still
+        # missed, because all four /vehicle/status/* topics kept publishing at a
+        # clean 50 Hz -- Autoware's side looked perfect while the actuator side
+        # was deaf.
+        steer_shaft = 0.0
 
         if engaged and cmd_fresh:
             lat = self.last_cmd.lateral
@@ -520,6 +566,19 @@ class GokartVehicleInterface(Node):
         g = GearReport()
         g.stamp = now
         g.report = self.gear
+        if t.angle_deg is not None:
+            m = Float32(); m.data = float(t.angle_deg); self.pub_shaft.publish(m)
+        if t.steer_adc is not None:
+            m = Int32(); m.data = int(t.steer_adc); self.pub_adc.publish(m)
+        # The telemetry attribute is brake_adc, not brake_raw. getattr with a
+        # default would have silently published nothing at all.
+        if t.brake_adc is not None:
+            m = Int32(); m.data = int(t.brake_adc); self.pub_brake_raw.publish(m)
+        if t.brake_cmd is not None:
+            m = Float32(); m.data = float(t.brake_cmd); self.pub_brake_cmd.publish(m)
+        if getattr(t, 'dac_v', None) is not None:
+            m = Float32(); m.data = float(t.dac_v); self.pub_dac.publish(m)
+
         self.pub_gear.publish(g)
 
     def _ratio_for(self, signed_angle: float) -> float:
