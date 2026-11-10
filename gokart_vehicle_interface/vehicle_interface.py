@@ -142,6 +142,10 @@ class GokartVehicleInterface(Node):
         # looks exactly like a dead DAC or a broken I2C link.
         #
         # DO NOT REMOVE THIS AS A STRAY BRAKE COMMAND. It is load-bearing.
+        # THE VEHICLE CANNOT CREEP -- see _longitudinal(). throttle 0.38 maps
+        # to ~1.23 V, clear of the 1.21 V RAMP deadzone measured in D-22/VEH-18 (1.14 V is the
+        # nominal motor start, but a slow ramp only produced motion at 1.21 V).
+        self.declare_parameter('min_move_throttle', 0.38)
         self.declare_parameter('throttle_arm_brake_s', 1.5)
         self.declare_parameter('throttle_arm_release_s', 0.5)
 
@@ -159,6 +163,11 @@ class GokartVehicleInterface(Node):
         self.heading = None          # from IMU orientation, for signing
         self.throttle_out = 0.0      # rate-limited, what actually goes on the wire
         self.throttle_armed = False  # has the ESC seen its brake press?
+        self._launch_latched = False # min-move floor is held until the natural
+                                     # command can carry the load -- see
+                                     # _longitudinal(); without the latch the
+                                     # floor oscillates and the kart lurches
+                                     # half a wheel at a time.
         self.arm_started = None      # wall time the arming sequence began
         self.last_tick = None
         self._vel_warned = False
@@ -525,9 +534,21 @@ class GokartVehicleInterface(Node):
         target_v = lon.velocity
         accel = lon.acceleration if lon.is_defined_acceleration else 0.0
 
-        if target_v <= 0.05 and accel <= 0.0:
+        # STOP vs CRAWL, corrected 2026-10-27.
+        # This threshold was 0.05 m/s, which is ABOVE what Autoware commands
+        # during a start from rest: the trajectory is SPATIAL, so its velocity
+        # at the ego is ~0.001 m/s and the controller faithfully emits ~0.026.
+        # The interface read that as "commanded stop" and applied brake 0.2 --
+        # so an engaged, correctly-planned vehicle was being BRAKED, never
+        # moved, never advanced along the trajectory, and never saw a larger
+        # command. Measured 2026-10-27: velocity 0.0126..0.0261, accel 0 (the
+        # PID leaves is_defined_acceleration False, so accel reads 0.0 here).
+        # A genuine stop command drives velocity to ~0 exactly, so 0.005 still
+        # catches it while leaving room for a legitimate crawl request.
+        if target_v <= 0.005 and accel <= 0.0:
             # Commanded stop. Brake proportional to requested deceleration.
             brake = min(1.0, abs(accel) * float(self.get_parameter('brake_gain').value))
+            self._launch_latched = False     # a real stop clears the latch
             return 0.0, max(brake, 0.2)
 
         err = target_v - self.velocity
@@ -535,6 +556,73 @@ class GokartVehicleInterface(Node):
         if err < -0.5:                       # overspeed -> ease off, then brake
             throttle = 0.0
             return 0.0, min(1.0, -err * 0.2)
+
+        # ---- MINIMUM MOVE THROTTLE, added 2026-10-27 -----------------------
+        # THIS VEHICLE CANNOT CREEP, and that turns any slow command into a
+        # PERMANENT STANDSTILL rather than slow motion:
+        #
+        #   target 0.25 m/s -> throttle 0.0625 -> 0.285 V  (ESC does nothing)
+        #   target 1.00 m/s -> throttle 0.2500 -> 1.140 V  (nominal start)
+        #
+        # Below the ESC deadzone nothing moves, so measured velocity stays 0,
+        # so the SPATIAL trajectory never advances to its next point, so the
+        # command never rises. Nothing errors; everything reports healthy.
+        #
+        # Observed three times now, each at a different layer:
+        #   AB2, 2026-10-02  63 s stationary, fully engaged          (§44)
+        #   2026-10-27       velocity_smoother engage_velocity 0.25
+        #   2026-10-27       the start-from-rest ramp, first points 0.0
+        #
+        # Fixing it upstream only moves the deadlock one layer down, because
+        # every layer is entitled to ask for a slow start. The floor belongs
+        # HERE, at the one place that knows the actuator cannot deliver it.
+        #
+        # Applied only when Autoware actually wants to move (target_v > 0.05,
+        # the stop branch above has already returned) and never over the
+        # overspeed branch. The interface's own max_throttle_rate limiter
+        # still governs how fast this is approached, so it is a floor, not a
+        # step.
+        # LAUNCH FLOOR WITH HYSTERESIS, corrected 2026-10-27 (second attempt).
+        #
+        # The first version applied the floor only while |v| < 0.05. That
+        # OSCILLATES, and it was observed in the field as the kart lurching
+        # half a wheel at a time:
+        #     stopped -> floor fires -> 1.23 V -> moves
+        #     |v| > 0.05 -> floor releases -> throttle = 0.026/4 = 0.0065
+        #                -> 0.03 V, back inside the deadzone -> stalls
+        #     stopped -> floor fires -> ...
+        #
+        # The cause is that the SPATIAL trajectory's velocity near the ego
+        # stays tiny until the kart has actually travelled a couple of metres,
+        # so releasing the floor at 0.05 m/s drops straight back into the
+        # deadzone. The floor therefore has to LATCH.
+        #
+        # It is held until one of two things is true:
+        #   * Autoware commands a stop (handled by the early return above,
+        #     which also clears the latch), or
+        #   * the natural mapping finally exceeds the floor, i.e. the planner
+        #     is asking for more than floor * max_speed (0.38 * 4.0 = 1.52 m/s).
+        #
+        # This does NOT defeat obstacle slow-downs. The floor is 1.23 V, which
+        # produces roughly 0.45-0.5 m/s -- it IS this vehicle's minimum moving
+        # speed. A request slower than that is not something the kart can do,
+        # so honouring it literally means standing still. A request to STOP is
+        # different in kind and still takes the brake branch above.
+        floor = float(self.get_parameter('min_move_throttle').value)
+        if throttle >= floor:
+            if self._launch_latched:
+                self.get_logger().info(
+                    'launch floor released: planner now asks '
+                    f'{target_v:.2f} m/s, above the {floor * max_speed:.2f} m/s '
+                    'the floor corresponds to', throttle_duration_sec=5.0)
+            self._launch_latched = False
+        else:
+            if not self._launch_latched:
+                self._launch_latched = True
+                self.get_logger().info(
+                    f'launch floor ENGAGED: {throttle:.3f} -> {floor:.3f} '
+                    f'(target {target_v:.2f} m/s maps below the ESC deadzone)')
+            throttle = floor
         return throttle, 0.0
 
     def _publish_status(self, t) -> None:
