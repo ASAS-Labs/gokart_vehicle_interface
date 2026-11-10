@@ -49,8 +49,11 @@ FLAG_THROTTLE_AUTH = 0x08
 
 JMODE_MANUAL, JMODE_AUTO, JMODE_FAULT = 0, 1, 2
 MODE_NAME = {0: 'MANUAL', 1: 'AUTO', 2: 'FAULT'}
+# jetson_link.h:55-63. 7 (ESTOP) was MISSING here, so the one fault an
+# operator deliberately causes logged as "None" -- added 2026-10-27 after it
+# cost a live misdiagnosis.
 FAULT_NAME = {0: 'none', 1: 'timeout', 2: 'checksum', 3: 'pad-lost',
-              4: 'adc', 5: 'can', 6: 'brake'}
+              4: 'adc', 5: 'can', 6: 'brake', 7: 'ESTOP'}
 
 # Matches v1 (10 field) and v2 (13 field) telemetry alike; extra fields are
 # tolerated so a firmware ahead of this file does not break the link.
