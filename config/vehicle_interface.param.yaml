@@ -78,8 +78,19 @@
     max_tire_angle_right: 0.2927   # 16.77 deg  LOWER BOUND, re-measure
 
     # ---- LONGITUDINAL ----------------------------------------------------
-    # Open loop. Only two measured points exist: DAC 1.14 V starts the motor,
-    # 1.66 V is roughly 4 m/s from a field calibration. Replace with a closed
-    # loop on /filter/velocity once a proper throttle sweep exists.
-    max_speed: 4.0             # PLACEHOLDER
+    # MEASURED INVERSE PLANT MODEL, 2026-11-29. Three points from runs 4-6:
+    #   1.230 V -> 0.000 m/s (held 349 s: below breakaway)
+    #   1.260 V -> 0.574 m/s
+    #   1.438 V -> 1.339 m/s
+    # => 4.30 (m/s)/V, zero-speed intercept 1.1265 V, so the firmware's
+    # 1.66 V cruise ceiling is 2.29 m/s. THE KART CANNOT DO 3 m/s; a 3 m/s
+    # request saturates at about 2.3. The old 4.0 here was a guess, and it
+    # made every command below 2.5 m/s land under breakaway voltage.
+    # A proper sweep (throttle_volts.py) is still owed; it changes these four
+    # numbers and no logic.
+    max_speed: 2.3             # MEASURED (3 points), was 4.0 PLACEHOLDER
+    volts_zero_speed: 1.1265
+    mps_per_volt: 4.30
+    volts_ceiling: 1.66
+    volts_min_move: 1.26
     brake_gain: 0.5            # PLACEHOLDER

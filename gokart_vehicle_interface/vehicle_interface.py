@@ -115,9 +115,49 @@ class GokartVehicleInterface(Node):
         self.declare_parameter('enable_brake', False)
         self.declare_parameter('enable_throttle', False)
 
-        # Longitudinal: crude open-loop map until a throttle sweep exists.
-        # Two measured points only: 1.14 V starts the motor, 1.66 V ~ 4 m/s.
-        self.declare_parameter('max_speed', 4.0)           # m/s at throttle 1.0
+        # ---- LONGITUDINAL VOLTAGE MODEL, rebuilt 2026-11-29 (session 4) ----
+        #
+        # WHAT WAS WRONG. The map was `throttle = target_v / max_speed` with
+        # max_speed 4.0, composed with the firmware's throttle->DAC curve
+        # (blink_example_main.c:throttle_to_voltage). That put every command
+        # below ~2.5 m/s underneath the voltage that moves a 300 lb kart:
+        #
+        #     cmd 1.8 m/s -> throttle 0.45 -> 1.279 V -> does not move
+        #     cmd 2.0 m/s -> throttle 0.50 -> 1.313 V -> does not move
+        #
+        # and we ran a 2.0 m/s cap for an entire field day. Five hacks had
+        # been stacked on top of it to compensate -- min_move_throttle, a
+        # latch, a release ceiling, a kick, a kick retry -- and all five are
+        # now DELETED. They were compensating for a wrong model instead of
+        # fixing it, and they interacted: see section 54 of the session log.
+        #
+        # THE MODEL. Measured, R20261129 runs 4-6, steady dac_v vs speed:
+        #     1.230 V -> 0.000 m/s   (held 349 s in run5 -- BELOW breakaway)
+        #     1.260 V -> 0.574 m/s
+        #     1.438 V -> 1.339 m/s
+        # Through the two moving points: slope 4.30 (m/s)/V, zero-speed
+        # intercept 1.1265 V. So the command we want is
+        #
+        #     volts(v) = volts_zero_speed + v / mps_per_volt
+        #
+        # clamped to [volts_min_move, volts_ceiling], and the INVERSE of the
+        # firmware curve turns those volts into a throttle fraction. The whole
+        # 0..1 throttle range is then meaningful instead of only its top 37.5%.
+        #
+        # WHAT THE OPERATOR MUST KNOW: 1.66 V is the firmware's cruise ceiling
+        # (CRUISE_MAX_V), and 4.30 * (1.66 - 1.1265) = 2.29 m/s. THE KART
+        # CANNOT DO 3 m/s. A 3 m/s request saturates at about 2.3. max_speed
+        # is set to the measured ceiling so the command scale stops lying
+        # about what the vehicle can do.
+        #
+        # THIS RESTS ON THREE POINTS. A proper sweep is still owed
+        # (throttle_volts.py, 1.25..1.60 V, 10 s ramp, 60 s hold). When it
+        # exists, only the four numbers below change -- no logic does.
+        self.declare_parameter('max_speed', 2.3)            # m/s at the ceiling (MEASURED, 3 pts)
+        self.declare_parameter('volts_zero_speed', 1.1265)  # V, the fit's intercept
+        self.declare_parameter('mps_per_volt', 4.30)        # (m/s)/V, the fit's slope
+        self.declare_parameter('volts_ceiling', 1.66)       # V, firmware CRUISE_MAX_V
+        self.declare_parameter('volts_min_move', 1.26)      # V, lowest that sustained motion
         self.declare_parameter('brake_gain', 0.5)          # per m/s^2 of decel
 
         # D-22. THE ESC WILL NOT FOLLOW A THROTTLE STEP. Measured 2026-09-08:
@@ -142,10 +182,70 @@ class GokartVehicleInterface(Node):
         # looks exactly like a dead DAC or a broken I2C link.
         #
         # DO NOT REMOVE THIS AS A STRAY BRAKE COMMAND. It is load-bearing.
-        # THE VEHICLE CANNOT CREEP -- see _longitudinal(). throttle 0.38 maps
-        # to ~1.23 V, clear of the 1.21 V RAMP deadzone measured in D-22/VEH-18 (1.14 V is the
-        # nominal motor start, but a slow ramp only produced motion at 1.21 V).
-        self.declare_parameter('min_move_throttle', 0.38)
+        # THE VEHICLE CANNOT CREEP -- see _longitudinal().
+
+        # DECELERATION AUTHORITY, added 2026-11-29 after R20261129-run2.
+        # The interface had exactly two brake paths -- commanded stop
+        # (target_v <= 0.005) and gross overspeed (err < -0.5) -- and between
+        # them it COASTED. Measured in the bag: Autoware ramped its command
+        # 3.195 -> 2.699 -> 0.934 -> 0.104 m/s over four seconds with an
+        # obstacle ahead, and brake_cmd stayed 0.0 the whole way. The kart
+        # freewheeled past the stop point and only stopped on the operator's
+        # pad E-STOP. See the comment block in _longitudinal().
+        #
+        # brake_prepos exists because of the dead stroke (section 20): 0.82-1.06 s
+        # from a retracted pot before the brake bites = 1.89 m at 4 mph. A brake
+        # that ramps up from zero spends that budget doing nothing, so the
+        # first command jumps straight to a value that has taken up the slack.
+        self.declare_parameter('brake_decel_min_speed', 0.5)   # m/s, below this the INS is not trustworthy
+        # 0.05 until 2026-11-29 (session 4). MEASURED in run7:
+        #   `BRAKING: cmd 0.59 m/s vs actual 0.51, command decel -0.50 -> brake
+        #    0.30 (trigger: overspeed)`
+        # 0.05 brakes the kart for being 0.08 m/s fast at half a metre per
+        # second, which during a launch means the brake fights the throttle.
+        # The INS is worth about +/-0.17 m/s at low speed, so anything under
+        # that is noise, not overspeed.
+        self.declare_parameter('brake_decel_err', 0.30)        # m/s faster than asked -> brake
+        self.declare_parameter('brake_cmd_decel', 0.5)         # m/s^2 of COMMAND collapse -> brake
+        self.declare_parameter('brake_prepos', 0.30)           # 0..1, takes up the dead stroke
+        self.declare_parameter('brake_decel_gain', 0.6)        # per m/s of error, on top of prepos
+        # HOLD. Both triggers are sampled at 10 Hz off a noisy command, so they
+        # flicker: benched against R20261129-run2 the raw rule gave
+        # brake/0/brake/0 at 0.3. On an actuator with 0.82-1.06 s of dead
+        # stroke, chatter is the WORST case -- the slack is released and
+        # retaken and the pads never arrive. Once a trigger fires, hold the
+        # brake for this long past the LAST trigger. A genuine stop command
+        # clears it early via the stop branch above.
+        self.declare_parameter('brake_hold_s', 1.0)
+
+        # ---- LAUNCH ASSIST, rebuilt 2026-11-29 (session 4) ----------------
+        # The voltage model above removes the need for a floor, a latch and a
+        # release ceiling: a small speed request now produces a small but REAL
+        # voltage instead of nearly none, so there is no dead zone to fall
+        # back into and nothing to oscillate about.
+        #
+        # ONE thing the model cannot capture: STATIC friction is larger than
+        # kinetic. 1.230 V held for 349 s in run5 never broke the kart loose,
+        # yet 1.260 V sustained 0.574 m/s once it was rolling. So the single
+        # surviving assist is "hold at least launch_volts while the planner is
+        # asking to move and we are not moving yet".
+        #
+        # 1.40 V is the operator's own measurement, 2026-11-29: "we need
+        # around 1.3 or 1.4 V for the vehicle to move; 1.4 is when it will
+        # start to move". It is deliberately above the 1.26 V sustain value.
+        #
+        # WIDE HYSTERESIS, so this cannot pulse the way the old floor did:
+        # it ARMS only below launch_arm_speed (genuinely stopped) and RELEASES
+        # only above launch_release_speed (clearly rolling, and above the
+        # +/-0.17 m/s the INS is worth at low speed). Between the two it holds
+        # whatever state it is in. launch_assist_max_s only bounds how long we
+        # will push a kart that is not responding at all -- chocked wheel,
+        # dragging brake, ESC never armed -- before backing off and SAYING SO,
+        # instead of sitting at 1.40 V in silence.
+        self.declare_parameter('launch_volts', 1.40)          # V, breakaway
+        self.declare_parameter('launch_arm_speed', 0.15)      # m/s, below this: arm
+        self.declare_parameter('launch_release_speed', 0.60)  # m/s, above this: release
+        self.declare_parameter('launch_assist_max_s', 4.0)    # s, then give up and warn
         self.declare_parameter('throttle_arm_brake_s', 1.5)
         self.declare_parameter('throttle_arm_release_s', 0.5)
 
@@ -163,11 +263,13 @@ class GokartVehicleInterface(Node):
         self.heading = None          # from IMU orientation, for signing
         self.throttle_out = 0.0      # rate-limited, what actually goes on the wire
         self.throttle_armed = False  # has the ESC seen its brake press?
-        self._launch_latched = False # min-move floor is held until the natural
-                                     # command can carry the load -- see
-                                     # _longitudinal(); without the latch the
-                                     # floor oscillates and the kart lurches
-                                     # half a wheel at a time.
+        self._assist_t0 = None       # monotonic start of the current launch
+                                     # assist episode, None when not assisting
+        self._assist_gave_up = False # assist ran past launch_assist_max_s
+        self._prev_target_v = None   # for d(target_v)/dt -- see _longitudinal()
+        self._prev_target_t = None
+        self._braking = False        # for a single log line per episode
+        self._brake_until = 0.0      # monotonic deadline -- see brake_hold_s
         self.arm_started = None      # wall time the arming sequence began
         self.last_tick = None
         self._vel_warned = False
@@ -526,9 +628,15 @@ class GokartVehicleInterface(Node):
     def _longitudinal(self, lon) -> tuple[float, float]:
         """Map Autoware's longitudinal command to throttle/brake in 0..1.
 
-        Open loop and crude on purpose: there is no validated throttle->speed
-        model yet, only two points (1.14 V starts the motor, 1.66 V ~ 4 m/s).
-        Replace with a closed loop on /filter/velocity once a sweep exists.
+        Throttle comes from the MEASURED inverse plant model (see
+        _throttle_for_speed and the vehicle_interface.param.yaml header):
+        3 points, 2026-11-29, slope 4.30 (m/s)/V about a 1.1265 V intercept.
+        The firmware ceiling of 1.66 V makes 2.29 m/s the top speed, so
+        max_speed is 2.3 and a 3 m/s request saturates.
+
+        Still open loop: nothing here corrects on measured speed. A closed
+        loop on /filter/velocity wants a proper voltage sweep first; the model
+        rests on only three points and one of them is a zero.
         """
         max_speed = float(self.get_parameter('max_speed').value)
         target_v = lon.velocity
@@ -545,85 +653,210 @@ class GokartVehicleInterface(Node):
         # PID leaves is_defined_acceleration False, so accel reads 0.0 here).
         # A genuine stop command drives velocity to ~0 exactly, so 0.005 still
         # catches it while leaving room for a legitimate crawl request.
-        if target_v <= 0.005 and accel <= 0.0:
+        if target_v <= 0.005 and accel <= 0.0:          # entry unchanged
             # Commanded stop. Brake proportional to requested deceleration.
-            brake = min(1.0, abs(accel) * float(self.get_parameter('brake_gain').value))
-            self._launch_latched = False     # a real stop clears the latch
-            return 0.0, max(brake, 0.2)
+            #
+            # FIXED 2026-12-11 (D-76, R20261210-run2b).  This used `accel`,
+            # which is 0.0 whenever is_defined_acceleration is False -- and
+            # Autoware's PID leaves it False on EVERY message (166/166 in the
+            # planner stop at t=85.5-90.5).  So every planner stop braked at the
+            # 0.2 floor (brake_cmd 204/1023) however hard the planner asked: it
+            # asked for -3.37 m/s2 and the kart managed -0.18 m/s2; at rest the
+            # same 0.2 let it roll BACKWARDS at up to 0.45 m/s.
+            # The PID fills `acceleration` even with the flag False (-3.37
+            # stopping, -1.5 stopped), so a STOP reads the raw field.  Floor is
+            # brake_prepos (0.30), not 0.2: below the pre-position the pads
+            # have not even reached the disc (dead stroke, section 20).
+            stop_acc = min(0.0, float(lon.acceleration))
+            brake = min(1.0, abs(stop_acc) * float(self.get_parameter('brake_gain').value))
+            self._assist_t0 = None           # a real stop ends any assist
+            self._assist_gave_up = False
+            self._braking = False
+            self._brake_until = 0.0
+            return 0.0, max(brake, float(self.get_parameter('brake_prepos').value))
 
         err = target_v - self.velocity
-        throttle = max(0.0, min(1.0, target_v / max(0.1, max_speed)))
-        if err < -0.5:                       # overspeed -> ease off, then brake
-            throttle = 0.0
-            return 0.0, min(1.0, -err * 0.2)
+        throttle, throttle_v = self._throttle_for_speed(target_v)
 
-        # ---- MINIMUM MOVE THROTTLE, added 2026-10-27 -----------------------
-        # THIS VEHICLE CANNOT CREEP, and that turns any slow command into a
-        # PERMANENT STANDSTILL rather than slow motion:
+        # ---- DECELERATION AUTHORITY, added 2026-11-29 ----------------------
+        # This replaces a single `if err < -0.5` overspeed branch whose gain
+        # (0.2) could not stop this vehicle, and which never fired at all in
+        # the case that mattered.
         #
-        #   target 0.25 m/s -> throttle 0.0625 -> 0.285 V  (ESC does nothing)
-        #   target 1.00 m/s -> throttle 0.2500 -> 1.140 V  (nominal start)
+        # MEASURED, R20261129-run2 t+16..t+20, obstacle_stop active:
+        #    t   speed  cmd_v   dac_v  brake_cmd
+        #   16   1.389  3.195   1.520     0.0
+        #   17   1.241  2.699   1.439     0.0
+        #   18   0.997  0.934   0.000     0.0
+        #   19   0.277  0.104   0.000     0.0
+        # Note cmd_v is ABOVE speed until t+18: the throttle map is ~60%
+        # optimistic (section 44), so the kart is always slower than commanded.
+        # An "am I faster than asked" test therefore stays silent through the
+        # entire approach. The signal that is unambiguous is the COMMAND
+        # COLLAPSING: -0.496 then -1.765 m/s^2. That is the planner saying stop.
         #
-        # Below the ESC deadzone nothing moves, so measured velocity stays 0,
-        # so the SPATIAL trajectory never advances to its next point, so the
-        # command never rises. Nothing errors; everything reports healthy.
+        # So there are two triggers, and either one is enough:
+        #   (a) the command is falling faster than brake_cmd_decel, or
+        #   (b) we are genuinely moving and going faster than asked.
         #
-        # Observed three times now, each at a different layer:
-        #   AB2, 2026-10-02  63 s stationary, fully engaged          (§44)
-        #   2026-10-27       velocity_smoother engage_velocity 0.25
-        #   2026-10-27       the start-from-rest ramp, first points 0.0
+        # (b) is gated on brake_decel_min_speed because self.velocity comes
+        # from /filter/velocity and the Xsens drops out of GNSS fusion when
+        # stationary -- a steady -0.17 m/s was observed on a motionless kart
+        # on 2026-11-29. Below 0.5 m/s that bias is the same size as the
+        # signal, and the kart stops by coasting in under a metre anyway.
         #
-        # Fixing it upstream only moves the deadlock one layer down, because
-        # every layer is entitled to ask for a slow start. The floor belongs
-        # HERE, at the one place that knows the actuator cannot deliver it.
-        #
-        # Applied only when Autoware actually wants to move (target_v > 0.05,
-        # the stop branch above has already returned) and never over the
-        # overspeed branch. The interface's own max_throttle_rate limiter
-        # still governs how fast this is approached, so it is a floor, not a
-        # step.
-        # LAUNCH FLOOR WITH HYSTERESIS, corrected 2026-10-27 (second attempt).
-        #
-        # The first version applied the floor only while |v| < 0.05. That
-        # OSCILLATES, and it was observed in the field as the kart lurching
-        # half a wheel at a time:
-        #     stopped -> floor fires -> 1.23 V -> moves
-        #     |v| > 0.05 -> floor releases -> throttle = 0.026/4 = 0.0065
-        #                -> 0.03 V, back inside the deadzone -> stalls
-        #     stopped -> floor fires -> ...
-        #
-        # The cause is that the SPATIAL trajectory's velocity near the ego
-        # stays tiny until the kart has actually travelled a couple of metres,
-        # so releasing the floor at 0.05 m/s drops straight back into the
-        # deadzone. The floor therefore has to LATCH.
-        #
-        # It is held until one of two things is true:
-        #   * Autoware commands a stop (handled by the early return above,
-        #     which also clears the latch), or
-        #   * the natural mapping finally exceeds the floor, i.e. the planner
-        #     is asking for more than floor * max_speed (0.38 * 4.0 = 1.52 m/s).
-        #
-        # This does NOT defeat obstacle slow-downs. The floor is 1.23 V, which
-        # produces roughly 0.45-0.5 m/s -- it IS this vehicle's minimum moving
-        # speed. A request slower than that is not something the kart can do,
-        # so honouring it literally means standing still. A request to STOP is
-        # different in kind and still takes the brake branch above.
-        floor = float(self.get_parameter('min_move_throttle').value)
-        if throttle >= floor:
-            if self._launch_latched:
+        # NEITHER trigger fires while the launch floor is latched. During a
+        # start from rest the INS bias could otherwise read as overspeed and
+        # brake the vehicle -- which is the 63-second AB2 deadlock, rebuilt.
+        now_m = time.monotonic()
+        cmd_decel = 0.0
+        if self._prev_target_t is not None:
+            dt_c = now_m - self._prev_target_t
+            if 1e-3 < dt_c < 1.0:
+                cmd_decel = (self._prev_target_v - target_v) / dt_c
+        self._prev_target_v, self._prev_target_t = target_v, now_m
+
+        decel_err = self.velocity - target_v
+        moving = self.velocity > float(self.get_parameter('brake_decel_min_speed').value)
+        trig_cmd = cmd_decel > float(self.get_parameter('brake_cmd_decel').value)
+        trig_err = moving and decel_err > float(self.get_parameter('brake_decel_err').value)
+
+        if trig_cmd or trig_err:
+            self._brake_until = now_m + float(self.get_parameter('brake_hold_s').value)
+
+        # GATING. An earlier version read `and not self._launch_latched`,
+        # which inhibited braking whenever the launch floor was latched -- and
+        # the floor WAS latched during the lurch, so the brake was blocked at
+        # exactly the moment it was needed. The floor is gone now, but the
+        # same hazard applies to the launch assist, so keep the gate narrow:
+        # the only real risk is the INS bias at standstill (a steady
+        # -0.17 m/s on a motionless kart). Once genuinely moving, braking is
+        # always allowed; at rest it is inhibited only while assisting.
+        allow_brake = (self.velocity
+                       > float(self.get_parameter('brake_decel_min_speed').value)
+                       or self._assist_t0 is None)
+        if now_m < self._brake_until and allow_brake:
+            brake = (float(self.get_parameter('brake_prepos').value)
+                     + float(self.get_parameter('brake_decel_gain').value)
+                     * max(0.0, decel_err))
+            brake = min(1.0, brake)
+            if not self._braking:
+                self._braking = True
                 self.get_logger().info(
-                    'launch floor released: planner now asks '
-                    f'{target_v:.2f} m/s, above the {floor * max_speed:.2f} m/s '
-                    'the floor corresponds to', throttle_duration_sec=5.0)
-            self._launch_latched = False
-        else:
-            if not self._launch_latched:
-                self._launch_latched = True
+                    f'BRAKING: cmd {target_v:.2f} m/s vs actual '
+                    f'{self.velocity:.2f}, command decel {cmd_decel:.2f} m/s2 '
+                    f'-> brake {brake:.2f} (trigger: '
+                    f'{"cmd-collapse" if trig_cmd else "overspeed"})')
+            return 0.0, brake
+        if self._braking:
+            self._braking = False
+            self.get_logger().info(
+                f'brake released: cmd {target_v:.2f} m/s, actual '
+                f'{self.velocity:.2f}', throttle_duration_sec=2.0)
+
+        # ---- LAUNCH ASSIST -------------------------------------------------
+        # All that is left of the old floor / latch / ceiling / kick stack.
+        # See the parameter block in __init__ for why, and section 54 of the
+        # session log for what each of those five hacks was compensating for.
+        #
+        # THE VEHICLE STILL CANNOT CREEP, and that is now a physical statement
+        # rather than a software one: volts_min_move (1.26 V) is about
+        # 0.57 m/s, so a request slower than that is honoured as 0.57 m/s.
+        # A request to STOP is different in kind and already returned above.
+        lv = float(self.get_parameter('launch_volts').value)
+        arm = float(self.get_parameter('launch_arm_speed').value)
+        rel = float(self.get_parameter('launch_release_speed').value)
+        max_s = float(self.get_parameter('launch_assist_max_s').value)
+
+        if throttle_v >= lv:
+            # The model already asks for breakaway voltage or more. Nothing to
+            # add, and nothing to hold on to.
+            if self._assist_t0 is not None:
                 self.get_logger().info(
-                    f'launch floor ENGAGED: {throttle:.3f} -> {floor:.3f} '
-                    f'(target {target_v:.2f} m/s maps below the ESC deadzone)')
-            throttle = floor
-        return throttle, 0.0
+                    f'launch assist off: planner now asks {target_v:.2f} m/s '
+                    f'= {throttle_v:.3f} V, at or above the {lv:.2f} V assist')
+            self._assist_t0 = None
+            self._assist_gave_up = False
+            return throttle, 0.0
+
+        if self._assist_t0 is None:
+            if self.velocity >= arm or self._assist_gave_up:
+                # Rolling slowly under the model's own voltage. Leave it alone;
+                # arming here is what made the old floor pulse.
+                #
+                # _assist_gave_up is the re-arm interlock. The give-up branch
+                # below now CLEARS _assist_t0 (so brake authority comes back,
+                # see the allow_brake gate above), which on its own would let
+                # this branch re-arm on the very next cycle and hold 1.40 V in
+                # a 4-second loop for ever. The flag is what stops that. It is
+                # cleared only by a commanded stop, by the planner asking for
+                # at least launch_volts, or by the kart actually rolling.
+                return throttle, 0.0
+            self._assist_t0 = now_m
+            self._assist_gave_up = False
+            self.get_logger().info(
+                f'launch assist ON: planner wants {target_v:.2f} m/s '
+                f'({throttle_v:.3f} V), holding {lv:.2f} V to break away')
+        elif self.velocity >= rel:
+            self.get_logger().info(
+                f'launch assist released: rolling at {self.velocity:.2f} m/s, '
+                f'handing back to the model at {throttle_v:.3f} V')
+            self._assist_t0 = None
+            self._assist_gave_up = False
+            return throttle, 0.0
+
+        if now_m - self._assist_t0 > max_s:
+            if not self._assist_gave_up:
+                self._assist_gave_up = True
+                self.get_logger().warning(
+                    f'launch assist GAVE UP: {max_s:.1f} s at {lv:.2f} V and '
+                    f'still only {self.velocity:.2f} m/s. Check the brake, the '
+                    f'ESC arm state (D-20) and the pad before retrying.')
+            # The assist is over, so stop claiming it is running. _assist_t0 is
+            # read by the allow_brake gate above; leaving it set here inhibited
+            # the deceleration brake for every speed below brake_decel_min_speed
+            # (0.5 m/s) for the rest of the run. Re-arming is prevented by
+            # _assist_gave_up, not by this timestamp.
+            self._assist_t0 = None
+            return throttle, 0.0
+
+        return self._volts_to_throttle(lv), 0.0
+
+    # ---- the firmware's throttle<->DAC curve, both directions -------------
+    # blink_example_main.c:throttle_to_voltage, motor_start_voltage 1.14,
+    # speed_cap_voltage 1.66, trigger_start_fraction 0.25. Kept here so the
+    # volts in our log are the volts on the wire.
+
+    @staticmethod
+    def _throttle_to_volts(throttle: float) -> float:
+        ms, sc, tsf = 1.14, 1.66, 0.25
+        if throttle <= tsf:
+            return (throttle / tsf) * ms
+        return ms + ((throttle - tsf) / (1.0 - tsf)) * (sc - ms)
+
+    @staticmethod
+    def _volts_to_throttle(volts: float) -> float:
+        """Inverse of _throttle_to_volts, clamped to 0..1."""
+        ms, sc, tsf = 1.14, 1.66, 0.25
+        if volts <= 0.0:
+            return 0.0
+        if volts <= ms:
+            return max(0.0, min(tsf, (volts / ms) * tsf))
+        return max(0.0, min(1.0, tsf + ((volts - ms) / (sc - ms)) * (1.0 - tsf)))
+
+    def _throttle_for_speed(self, target_v: float) -> tuple[float, float]:
+        """Commanded speed -> (throttle 0..1, the DAC volts it should produce).
+
+        The measured inverse plant model. See the parameter block in __init__
+        for the three points it is fitted to and what is still owed.
+        """
+        v0 = float(self.get_parameter('volts_zero_speed').value)
+        k = max(0.1, float(self.get_parameter('mps_per_volt').value))
+        vmin = float(self.get_parameter('volts_min_move').value)
+        vmax = float(self.get_parameter('volts_ceiling').value)
+        volts = v0 + max(0.0, target_v) / k
+        volts = max(vmin, min(vmax, volts))
+        return self._volts_to_throttle(volts), volts
 
     def _publish_status(self, t) -> None:
         now = self.get_clock().now().to_msg()
